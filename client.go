@@ -13,7 +13,7 @@ import (
 	"sync"
 )
 
-const userAgent = "iqx-lookup-go/0.2.1"
+const userAgent = "iqx-lookup-go/0.3.0"
 
 // Client is the IQX Lookup API client.
 type Client struct {
@@ -335,11 +335,14 @@ func (c *Client) extractRateLimitInfo(header http.Header) {
 }
 
 // mapStatusError creates a typed error based on the HTTP status code.
+//
+// The body is parsed as JSON once when it appears to be JSON-shaped so
+// dispatchers needing structured fields (e.g. the 402 branch reading
+// tier/limit/reason) can read them without re-parsing — mirror of the
+// body-capture-then-dispatch pattern used in the TypeScript and Python
+// SDKs (Neivi-IT/iqx-lookup-{typescript,python}).
 func (c *Client) mapStatusError(statusCode int, header http.Header, body []byte) error {
-	message := strings.TrimSpace(string(body))
-	if message == "" {
-		message = http.StatusText(statusCode)
-	}
+	parsed, message := parseErrorBody(body, statusCode)
 
 	base := &IqxLookupError{
 		StatusCode: statusCode,
@@ -349,6 +352,27 @@ func (c *Client) mapStatusError(statusCode int, header http.Header, body []byte)
 	switch statusCode {
 	case http.StatusUnauthorized:
 		return &UnauthorizedError{IqxLookupError: base}
+	case http.StatusPaymentRequired:
+		ple := &PlanLimitExceededError{IqxLookupError: base}
+		if parsed != nil {
+			if v, ok := parsed["tier"].(string); ok {
+				ple.Tier = v
+			}
+			// JSON numbers decode as float64; coerce to int defensively.
+			if v, ok := parsed["limit"].(float64); ok {
+				ple.Limit = int(v)
+			}
+			if v, ok := parsed["reason"].(string); ok {
+				// Forward-compat: only assign when the value matches one of the
+				// known constants; unknown strings stay as the empty PlanLimitReason
+				// so consumers fall through to the legacy "upgrade your plan" branch.
+				switch PlanLimitReason(v) {
+				case ReasonQuotaExceeded, ReasonTenantResolutionFailed, ReasonLimitResolutionFailed:
+					ple.Reason = PlanLimitReason(v)
+				}
+			}
+		}
+		return ple
 	case http.StatusForbidden:
 		return &ForbiddenError{IqxLookupError: base}
 	case http.StatusNotFound:
@@ -373,4 +397,35 @@ func (c *Client) mapStatusError(statusCode int, header http.Header, body []byte)
 	default:
 		return base
 	}
+}
+
+// parseErrorBody tries to parse the response body as a JSON object once,
+// returning both the parsed map (or nil if the body is not a JSON object)
+// and the extracted human-readable message. Falls back to the raw body
+// text, then to the HTTP status text, for the message half.
+//
+// The parsed map is then available to dispatchers that need to read
+// structured fields without re-parsing the bytes — currently the 402
+// branch (tier/limit/reason).
+func parseErrorBody(body []byte, statusCode int) (map[string]any, string) {
+	raw := strings.TrimSpace(string(body))
+	if raw == "" {
+		return nil, http.StatusText(statusCode)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		// Body is not a JSON object — surface the raw text as the message.
+		return nil, raw
+	}
+
+	// Try a few common message keys.
+	for _, key := range []string{"message", "error", "detail", "errorMessage"} {
+		if v, ok := parsed[key].(string); ok && v != "" {
+			return parsed, v
+		}
+	}
+	// JSON parsed but no recognizable message field — fall back to raw text
+	// while keeping the parsed dict available.
+	return parsed, raw
 }
