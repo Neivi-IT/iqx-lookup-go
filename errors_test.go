@@ -178,6 +178,83 @@ func TestRateLimitError_EmbeddedBaseIsAccessible(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// PlanLimitExceededError (HTTP 402)
+// ---------------------------------------------------------------------------
+
+func TestPlanLimitExceededError_ErrorMessage(t *testing.T) {
+	err := &PlanLimitExceededError{
+		IqxLookupError: &IqxLookupError{StatusCode: 402, Message: "quota exceeded"},
+		Tier:           "FREE",
+		Limit:          10,
+		Reason:         ReasonQuotaExceeded,
+	}
+	got := err.Error()
+	if !strings.Contains(got, "402") {
+		t.Errorf("expected 402 in error message, got: %q", got)
+	}
+	if !strings.Contains(got, "quota exceeded") {
+		t.Errorf("expected message text, got: %q", got)
+	}
+}
+
+func TestPlanLimitExceededError_ImplementsError(t *testing.T) {
+	var _ error = &PlanLimitExceededError{}
+}
+
+func TestPlanLimitExceededError_Fields(t *testing.T) {
+	err := &PlanLimitExceededError{
+		IqxLookupError: &IqxLookupError{StatusCode: 402, Message: "no tenant"},
+		Tier:           "FREE",
+		Limit:          0,
+		Reason:         ReasonTenantResolutionFailed,
+	}
+	if err.Tier != "FREE" {
+		t.Errorf("expected Tier=FREE, got %q", err.Tier)
+	}
+	if err.Limit != 0 {
+		t.Errorf("expected Limit=0, got %d", err.Limit)
+	}
+	if err.Reason != ReasonTenantResolutionFailed {
+		t.Errorf("expected Reason=TenantResolutionFailed, got %q", err.Reason)
+	}
+}
+
+func TestPlanLimitExceededError_LegacyReasonIsEmpty(t *testing.T) {
+	// Older backend deploys pre-#490 don't emit reason; the dispatcher
+	// surfaces that as the empty PlanLimitReason.
+	err := &PlanLimitExceededError{
+		IqxLookupError: &IqxLookupError{StatusCode: 402, Message: "quota"},
+		Tier:           "FREE",
+		Limit:          10,
+	}
+	if err.Reason != "" {
+		t.Errorf("expected empty Reason for legacy body, got %q", err.Reason)
+	}
+}
+
+func TestPlanLimitExceededError_EmbeddedBaseIsAccessible(t *testing.T) {
+	base := &IqxLookupError{StatusCode: 402, Message: "plan limit"}
+	err := &PlanLimitExceededError{IqxLookupError: base, Tier: "FREE", Limit: 10}
+	if err.StatusCode != 402 {
+		t.Errorf("expected StatusCode=402 via embedding, got %d", err.StatusCode)
+	}
+}
+
+func TestPlanLimitReason_KnownConstantsCarryBackendTokens(t *testing.T) {
+	// Mirror-discipline guard duplicated here so the errors_test suite is
+	// self-contained for the contract.
+	if string(ReasonQuotaExceeded) != "QUOTA_EXCEEDED" {
+		t.Errorf("ReasonQuotaExceeded drift: %q", ReasonQuotaExceeded)
+	}
+	if string(ReasonTenantResolutionFailed) != "TENANT_RESOLUTION_FAILED" {
+		t.Errorf("ReasonTenantResolutionFailed drift: %q", ReasonTenantResolutionFailed)
+	}
+	if string(ReasonLimitResolutionFailed) != "LIMIT_RESOLUTION_FAILED" {
+		t.Errorf("ReasonLimitResolutionFailed drift: %q", ReasonLimitResolutionFailed)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Type-assertion and errors.As compatibility
 // ---------------------------------------------------------------------------
 
@@ -187,6 +264,7 @@ func TestErrorTypes_TypeAssertions(t *testing.T) {
 		err  error
 	}{
 		{"UnauthorizedError", &UnauthorizedError{IqxLookupError: &IqxLookupError{StatusCode: 401}}},
+		{"PlanLimitExceededError", &PlanLimitExceededError{IqxLookupError: &IqxLookupError{StatusCode: 402, Message: "quota"}, Tier: "FREE", Limit: 10, Reason: ReasonQuotaExceeded}},
 		{"ForbiddenError", &ForbiddenError{IqxLookupError: &IqxLookupError{StatusCode: 403}}},
 		{"NotFoundError", &NotFoundError{IqxLookupError: &IqxLookupError{StatusCode: 404}}},
 		{"RateLimitError", &RateLimitError{IqxLookupError: &IqxLookupError{StatusCode: 429}}},

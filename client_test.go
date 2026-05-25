@@ -404,8 +404,8 @@ func TestHeaders_UserAgent(t *testing.T) {
 	_ = srv
 
 	_, _ = c.ValidateEmail(context.Background(), "a@b.com")
-	if gotUA != "iqx-lookup-go/0.2.1" {
-		t.Errorf("expected User-Agent=iqx-lookup-go/0.2.1, got %q", gotUA)
+	if gotUA != "iqx-lookup-go/0.3.0" {
+		t.Errorf("expected User-Agent=iqx-lookup-go/0.3.0, got %q", gotUA)
 	}
 }
 
@@ -1288,5 +1288,196 @@ func TestError_MalformedJSON_ReturnsError(t *testing.T) {
 	msg := strings.ToLower(err.Error())
 	if !strings.Contains(msg, "decode") && !strings.Contains(msg, "unmarshal") && !strings.Contains(msg, "invalid") {
 		t.Errorf("error message should mention decode/unmarshal/invalid, got: %q", err.Error())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 402 — Plan Limit Exceeded (oalles/eneriqx-backend#490)
+//
+// Mirrors the backend's PlanLimitExceededException.Reason enum verbatim
+// across the SDK's reason constants. Forward-compat: unknown reason values
+// surface as the empty PlanLimitReason so consumers fall through to the
+// legacy "upgrade your plan" branch.
+// ---------------------------------------------------------------------------
+
+func TestError_402PlanLimit_QuotaExceeded(t *testing.T) {
+	srv, c := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"message":"Quota exceeded","tier":"FREE","limit":10,"reason":"QUOTA_EXCEEDED"}`))
+	})
+	_ = srv
+
+	_, err := c.ValidateEmail(context.Background(), "a@b.com")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	var ple *PlanLimitExceededError
+	if !errorAs(err, &ple) {
+		t.Fatalf("expected *PlanLimitExceededError, got %T: %v", err, err)
+	}
+	if ple.Tier != "FREE" {
+		t.Errorf("expected Tier=FREE, got %q", ple.Tier)
+	}
+	if ple.Limit != 10 {
+		t.Errorf("expected Limit=10, got %d", ple.Limit)
+	}
+	if ple.Reason != ReasonQuotaExceeded {
+		t.Errorf("expected Reason=ReasonQuotaExceeded, got %q", ple.Reason)
+	}
+	if ple.StatusCode != http.StatusPaymentRequired {
+		t.Errorf("expected StatusCode=402, got %d", ple.StatusCode)
+	}
+}
+
+func TestError_402PlanLimit_TenantResolutionFailed(t *testing.T) {
+	srv, c := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"message":"No tenant","tier":"FREE","limit":0,"reason":"TENANT_RESOLUTION_FAILED"}`))
+	})
+	_ = srv
+
+	_, err := c.ValidateEmail(context.Background(), "a@b.com")
+	var ple *PlanLimitExceededError
+	if !errorAs(err, &ple) {
+		t.Fatalf("expected *PlanLimitExceededError, got %T: %v", err, err)
+	}
+	if ple.Reason != ReasonTenantResolutionFailed {
+		t.Errorf("expected Reason=ReasonTenantResolutionFailed, got %q", ple.Reason)
+	}
+	if ple.Tier != "FREE" {
+		t.Errorf("expected Tier=FREE, got %q", ple.Tier)
+	}
+	if ple.Limit != 0 {
+		t.Errorf("expected Limit=0, got %d", ple.Limit)
+	}
+}
+
+func TestError_402PlanLimit_LimitResolutionFailed(t *testing.T) {
+	srv, c := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"message":"SPI failure","tier":"PRO","limit":100,"reason":"LIMIT_RESOLUTION_FAILED"}`))
+	})
+	_ = srv
+
+	_, err := c.ValidateEmail(context.Background(), "a@b.com")
+	var ple *PlanLimitExceededError
+	if !errorAs(err, &ple) {
+		t.Fatalf("expected *PlanLimitExceededError, got %T: %v", err, err)
+	}
+	if ple.Reason != ReasonLimitResolutionFailed {
+		t.Errorf("expected Reason=ReasonLimitResolutionFailed, got %q", ple.Reason)
+	}
+}
+
+func TestError_402PlanLimit_LegacyBodyWithoutReason(t *testing.T) {
+	// Older deploys pre-#490 emit only tier+limit; reason field absent entirely.
+	srv, c := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"message":"Quota exceeded","tier":"FREE","limit":10}`))
+	})
+	_ = srv
+
+	_, err := c.ValidateEmail(context.Background(), "a@b.com")
+	var ple *PlanLimitExceededError
+	if !errorAs(err, &ple) {
+		t.Fatalf("expected *PlanLimitExceededError, got %T: %v", err, err)
+	}
+	if ple.Reason != "" {
+		t.Errorf("expected empty Reason for legacy body, got %q", ple.Reason)
+	}
+	if ple.Tier != "FREE" {
+		t.Errorf("expected Tier=FREE, got %q", ple.Tier)
+	}
+	if ple.Limit != 10 {
+		t.Errorf("expected Limit=10, got %d", ple.Limit)
+	}
+}
+
+func TestError_402PlanLimit_ForwardCompatUnknownReason(t *testing.T) {
+	// A future backend release adds a 4th Reason value the SDK does not yet
+	// recognize. Forward-compat: the SDK MUST NOT crash and MUST surface the
+	// reason as the empty string so consumers fall through to the legacy
+	// "upgrade your plan" branch.
+	srv, c := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"message":"future","tier":"FREE","limit":10,"reason":"NEW_FUTURE_VALUE_NOT_YET_IN_SDK"}`))
+	})
+	_ = srv
+
+	_, err := c.ValidateEmail(context.Background(), "a@b.com")
+	var ple *PlanLimitExceededError
+	if !errorAs(err, &ple) {
+		t.Fatalf("expected *PlanLimitExceededError, got %T: %v", err, err)
+	}
+	if ple.Reason != "" {
+		t.Errorf("expected empty Reason for forward-compat unknown value, got %q", ple.Reason)
+	}
+}
+
+func TestError_402PlanLimit_OnPostEndpoint(t *testing.T) {
+	// POST endpoints (analyze_password, validate_credit_card) share the same
+	// dispatch path; verify the 402 branch fires there too.
+	srv, c := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"message":"Quota","tier":"FREE","limit":10,"reason":"QUOTA_EXCEEDED"}`))
+	})
+	_ = srv
+
+	_, err := c.AnalyzePassword(context.Background(), "abc")
+	var ple *PlanLimitExceededError
+	if !errorAs(err, &ple) {
+		t.Fatalf("expected *PlanLimitExceededError on POST 402, got %T: %v", err, err)
+	}
+	if ple.Reason != ReasonQuotaExceeded {
+		t.Errorf("expected Reason=ReasonQuotaExceeded on POST, got %q", ple.Reason)
+	}
+}
+
+func TestError_402PlanLimit_StatusCodeFieldIsAccessible(t *testing.T) {
+	// Sanity: ensure errors.As gives access to embedded base fields.
+	srv, c := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPaymentRequired)
+		_, _ = w.Write([]byte(`{"message":"bla","tier":"FREE","limit":10,"reason":"QUOTA_EXCEEDED"}`))
+	})
+	_ = srv
+
+	_, err := c.ValidateEmail(context.Background(), "a@b.com")
+	var ple *PlanLimitExceededError
+	if !errorAs(err, &ple) {
+		t.Fatalf("expected *PlanLimitExceededError, got %T: %v", err, err)
+	}
+	if ple.StatusCode != 402 {
+		t.Errorf("expected StatusCode=402 via embedded *IqxLookupError, got %d", ple.StatusCode)
+	}
+	if !strings.Contains(ple.Error(), "402") {
+		t.Errorf("Error() should mention status 402, got %q", ple.Error())
+	}
+}
+
+func TestPlanLimitReason_ValueSpaceMatchesBackend(t *testing.T) {
+	// Mirror-discipline guard: assert the SDK's PlanLimitReason constants map
+	// to the exact 3 string tokens the backend emits. If the backend ever
+	// adds a 4th value, this test still passes (it asserts the SDK's 3 known
+	// values) — and the sibling SDK-update issue (per brief § Riesgos) is
+	// the right channel for adding the 4th constant rather than silent drift.
+	cases := []struct {
+		got  PlanLimitReason
+		want string
+	}{
+		{ReasonQuotaExceeded, "QUOTA_EXCEEDED"},
+		{ReasonTenantResolutionFailed, "TENANT_RESOLUTION_FAILED"},
+		{ReasonLimitResolutionFailed, "LIMIT_RESOLUTION_FAILED"},
+	}
+	for _, tc := range cases {
+		if string(tc.got) != tc.want {
+			t.Errorf("PlanLimitReason value mismatch: got %q, want %q (backend mirror)", tc.got, tc.want)
+		}
 	}
 }

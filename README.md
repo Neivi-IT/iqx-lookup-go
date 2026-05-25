@@ -120,7 +120,46 @@ if err != nil {
 }
 ```
 
-Available error types: `UnauthorizedError` (401), `ForbiddenError` (403), `NotFoundError` (404), `RateLimitError` (429), `ServiceUnavailableError` (503). All embed `*IqxLookupError`.
+Available error types: `UnauthorizedError` (401), `PlanLimitExceededError` (402), `ForbiddenError` (403), `NotFoundError` (404), `RateLimitError` (429), `ServiceUnavailableError` (503). All embed `*IqxLookupError`.
+
+### Plan limit errors (HTTP 402)
+
+The plan-limit gate distinguishes *why* a request was rejected via the optional `Reason` field on `PlanLimitExceededError`. Branch on the reason to surface accurate UX — for example `ReasonTenantResolutionFailed` means the caller is misconfigured (no resolvable tenant context), not that they actually exceeded a quota:
+
+```go
+import (
+	"errors"
+	"fmt"
+	iqx "github.com/Neivi-IT/iqx-lookup-go"
+)
+
+result, err := client.ValidateEmail(ctx, "user@example.com")
+if err != nil {
+	var ple *iqx.PlanLimitExceededError
+	if errors.As(err, &ple) {
+		switch ple.Reason {
+		case iqx.ReasonTenantResolutionFailed:
+			fmt.Println("No valid tenant context — check your auth setup.")
+		case iqx.ReasonLimitResolutionFailed:
+			fmt.Println("Transient backend error — retry shortly.")
+		default:
+			// ReasonQuotaExceeded OR empty (legacy backend, or forward-compat unknown)
+			fmt.Printf("Plan quota exceeded (%s, limit=%d). Consider upgrading.\n", ple.Tier, ple.Limit)
+		}
+	}
+}
+```
+
+| `Reason` value | Meaning | Recommended UX |
+|---|---|---|
+| `ReasonQuotaExceeded` | Caller has genuinely exceeded their plan quota | "Upgrade your plan" CTA |
+| `ReasonTenantResolutionFailed` | Request reached the gate with no resolvable tenant context | "Check your auth setup" |
+| `ReasonLimitResolutionFailed` | Backend SPI failure resolving the limit (likely transient) | "Retry shortly" / escalate |
+| `""` (empty) | Older backend deploy not yet emitting `reason`, OR a future backend value the SDK does not yet recognize | Fall back to the legacy "upgrade your plan" branch |
+
+**Backward compat:** consumers reading only `Tier` + `Limit` from `PlanLimitExceededError` continue to work unchanged.
+
+**Forward compat:** when the backend introduces a 4th value, this SDK surfaces it as `Reason: ""` until the SDK is updated. The `default` branch in your `switch` handles both the legacy and the forward-compat cases.
 
 ## Requirements
 
